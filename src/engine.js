@@ -9,6 +9,9 @@
 import { SYMBOLS, TIMEFRAMES } from "./market/symbols.js";
 import { getMarketData, assessFreshness } from "./market/biquote.js";
 import { analyze } from "./smc/analyze.js";
+import { sessionContext, sessionSummary } from "./marketclock.js";
+import { assessActivity, aggregateConditions } from "./activity.js";
+import { technicalSnapshot, technicalAgreement } from "./indicators.js";
 
 // ######################################################
 // PART 1: DECISION ENGINE
@@ -57,6 +60,19 @@ function finite(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
+
+const fmtPrice = (symbol, v) => (finite(v) === null ? "—" : Number(v).toFixed(String(symbol).startsWith("XAU") ? 2 : String(symbol).endsWith("JPY") ? 3 : 5));
+
+// compact copies of the activity / indicator results that travel with every signal
+const marketOf = (a) => a ? {
+  condition: a.condition, dataCondition: a.dataCondition ?? a.condition, label: a.label, advice: a.advice, reasons: a.reasons,
+  metrics: a.metrics, volatilityScore: a.volatilityScore, liquidityScore: a.liquidityScore, trendStrength: a.trendStrength
+} : null;
+const techOf = (t, ag) => (t?.ok ? {
+  rsi: finite(t.rsi) === null ? null : Number(t.rsi.toFixed(1)), macdHist: t.macdHist, macdCross: t.macdCross, emaTrend: t.emaTrend,
+  adx: finite(t.adx) === null ? null : Number(t.adx.toFixed(1)), trendStrength: t.trendStrength,
+  patterns: (t.patterns ?? []).slice(0, 3), agreement: ag ?? null
+} : null);
 
 function getDistance(price, top, bottom) {
   if (price < bottom) return bottom - price;
@@ -349,8 +365,11 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
     decision: "NO_TRADE", direction: null, watch: false, score: 0, maxScore: 100, confidence: 0, quality: null,
     tier: mode.toUpperCase(), breakdown: scores, is_sd: false, confidenceLabel: "Insufficient evidence",
     reasons: [], confluence: [], evidence: [], candidateZone: null, levels: null,
-    entryStatus: "NOT_CONFIRMED", session: null, setupKey: null, management: null, sizing: null
+    entryStatus: "NOT_CONFIRMED", session: null, setupKey: null, management: null, sizing: null,
+    market: null, technical: null, explanation: [], sessionInfo: null
   };
+  let caution = false;            // low activity / news / indicators disagree: still a signal, but half risk and B-grade
+  const cautionNotes = [];
 
   if (price === null || price <= 0 || atr === null || atr <= 0) {
     result.reasons.push("Invalid price or ATR."); return result;
@@ -366,19 +385,35 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
     result.reasons.push("Invalid analysis: candlesAnalysed missing."); return result;
   }
 
-  // 1. SESSION
-  const session = getTradingSession(options.timestamp ?? analysis.latestCandleTime ?? Date.now());
+  // 1. SESSION (daylight-saving aware). London and New York count all session long;
+  //    Tokyo and Sydney count for their priority pairs. Priorities are never restrictions on analysis.
+  const tsNow = options.timestamp ?? analysis.latestCandleTime ?? Date.now();
+  const session = getTradingSession(tsNow);            // legacy name used in alerts (LONDON_OPEN, NY_MID ...)
   result.session = session;
-  const allowed = P.killzonesOnly
-    ? ["LONDON_OPEN", "NY_OPEN"]
-    : ["LONDON_OPEN", "NY_OPEN", "LONDON_MID", "NY_MID"];
-  if (!allowed.includes(session)) {
-    result.reasons.push(`Rejected: session ${session} not allowed in ${mode} mode.`);
+  const sc = sessionContext(tsNow, options.symbol);
+  result.sessionInfo = { headline: sc.label, active: sc.active, overlap: sc.summary.overlap?.key ?? null, relevance: sc.relevance };
+  if (!sc.tradable) {
+    result.reasons.push(`Rejected: no suitable session is open (${sc.label}).`);
     return result;
   }
   const isOpen = session === "LONDON_OPEN" || session === "NY_OPEN";
   scores.session = isOpen ? 10 : 5;
-  result.confluence.push(session.replaceAll("_", " "));
+  result.confluence.push(sc.summary.overlap ? sc.summary.overlap.name : session.replaceAll("_", " "));
+
+  // 1b. MARKET ACTIVITY: dead zones are confirmed from the candles, never from the clock alone
+  const act = options.activity;
+  if (act) {
+    result.market = marketOf(act);
+    if ((act.dataCondition ?? act.condition) === "DEAD_ZONE") {
+      result.reasons.push(`Rejected: DEAD ZONE DETECTED. ${act.reasons.slice(0, 2).join(" ")} Wait for better conditions.`);
+      return result;
+    }
+    if ((act.dataCondition ?? act.condition) === "LOW_ACTIVITY") {
+      if (options.blockLowActivity) { result.reasons.push("Rejected: LOW ACTIVITY and you chose to block low-activity signals."); return result; }
+      caution = true; cautionNotes.push("Low market activity: half risk");
+    }
+    if (act.condition === "NEWS_VOLATILITY") { caution = true; cautionNotes.push("High-impact news is close: half risk"); }
+  }
 
   // 2. HTF ALIGNMENT (mandatory in both tiers)
   const htfTrend = String(options.htfTrend ?? "").toLowerCase();
@@ -392,6 +427,20 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
   }
   scores.htf = 20;
   result.confluence.push(`${trend.toUpperCase()} Trend + HTF aligned`);
+
+  // 2b. INDICATORS (moving averages, MACD, RSI): all three against the trade rejects it; two against means caution
+  const tech = options.technical;
+  let agreement = null;
+  if (tech?.ok) {
+    agreement = technicalAgreement(tech, trend);
+    result.technical = techOf(tech, agreement);
+    if (agreement.oppose >= 3) {
+      result.reasons.push(`Rejected: moving averages, MACD and RSI all point against a ${result.direction}.`);
+      return result;
+    }
+    if (agreement.oppose === 2) { caution = true; cautionNotes.push("Two of three indicators disagree: half risk"); }
+    result.confluence.push(`Indicators: ${agreement.agree} agree, ${agreement.oppose} oppose`);
+  }
 
   // 3. COLLECT CANDIDATES
   const recentEvents = [...(analysis.structureEvents ?? [])]
@@ -600,7 +649,22 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
     result.reasons.push(`Invalid ${result.direction} price structure.`); return result;
   }
 
-  const plan = buildSizing(risk, options, P.riskScale, takeProfit.length);
+  // plain-language technical explanation that travels with the signal
+  const ev = result.evidence, ex = [];
+  if (ev?.event) ex.push(`${ev.event.type === "CHOCH" ? "Change of character" : "Break of structure"} ${trend === "bullish" ? "up" : "down"} through ${fmtPrice(options.symbol, ev.event.level)}`);
+  if (ev?.sweep) ex.push(`Liquidity sweep at ${fmtPrice(options.symbol, ev.sweep.level)} before the move`);
+  ex.push(`Order block ${fmtPrice(options.symbol, blockBottom)} to ${fmtPrice(options.symbol, blockTop)} ${retested ? "has been retested" : "is still ahead of price"}`);
+  if (ev?.fvg) ex.push("Fair value gap formed in the same move");
+  ex.push(`Price is in the ${trend === "bullish" ? "discount" : "premium"} half of the range`);
+  ex.push(`Higher timeframe (${htfTrend}) agrees`);
+  for (const d of agreement?.details ?? []) ex.push(`${d.state === "agree" ? "Agrees: " : d.state === "oppose" ? "Against: " : ""}${d.text}`);
+  if (tech?.patterns?.length) ex.push(`Candle pattern: ${tech.patterns.map((x) => x.name).slice(0, 2).join(", ")}`);
+  ex.push(`Session: ${sc.label}`);
+  if (act) ex.push(`Market condition: ${act.label}`);
+  for (const n of cautionNotes) ex.push(n);
+  result.explanation = ex;
+
+  const plan = buildSizing(risk, options, Math.min(P.riskScale, caution ? 0.5 : 1), takeProfit.length);
   result.sizing = plan.sizing;
   result.management = plan.management;
 
@@ -625,9 +689,12 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
   result.entryStatus = "CONFIRMED_ENTRY";
   result.decision = result.direction;
   result.confidence = result.score;
-  if (mode === "strict") {
+  if (mode === "strict" && !caution) {
     result.quality = result.score >= 100 ? "HIGH" : "GOOD";
     result.confidenceLabel = result.score >= 100 ? "High Quality Setup" : "Good Setup";
+  } else if (mode === "strict") {
+    result.quality = "B-GRADE";
+    result.confidenceLabel = "Cautious setup (reduced risk)";
   } else {
     result.quality = "B-GRADE";
     result.confidenceLabel = "Lower-confidence setup (reduced risk)";
@@ -761,7 +828,7 @@ export function evaluateWithQuota(analysis, currentPrice, options = {}, tracker 
 // ######################################################
 // PART 2: DATA, ANALYSIS AND ALL-PAIRS SCANNER
 // ######################################################
-export const ENGINE_VERSION = "3.4.1";
+export const ENGINE_VERSION = "4.0.0";
 export const DEFAULT_CANDLE_LIMIT = 300;
 const MIN_CLOSED_CANDLES = 30;
 const HTF_CANDLE_LIMIT = DEFAULT_CANDLE_LIMIT;   // same limit so higher-timeframe data is shared
@@ -1006,13 +1073,30 @@ function decide(ctx, opts = {}) {
   const timestamp = opts.timestamp ?? Number(lastClosed.time);
   const lastCandle = ohlc(lastClosed);
 
+  // market activity (dead zone etc.) and indicators, computed once per context
+  const newsInfo = opts.newsRisk?.[symbolKey] ?? null;
+  if (!ctx._act) {
+    ctx._act = assessActivity(closedCandles, {
+      quietPrior: sessionSummary(timestamp).quietPrior, newsActive: !!newsInfo?.active, newsText: newsInfo?.text ?? null,
+      previous: opts.previousConditions?.[symbolKey] ?? null
+    });
+  }
+  if (!ctx._tech) ctx._tech = technicalSnapshot(closedCandles);
+
   let setup = evaluateSetup(analysis, currentPrice, {
     mode, symbol: symbolKey, timeframe: tfKey,
     htfTrend: htf.trend, htfError: htf.error, htfLevels: opts.htfLevels,
-    account: opts.account, lastCandle, prevCandle: ohlc(prevClosed), candleMs, timestamp
+    account: opts.account, lastCandle, prevCandle: ohlc(prevClosed), candleMs, timestamp,
+    activity: ctx._act, technical: ctx._tech, blockLowActivity: opts.blockLowActivity
   });
   if (!setup || typeof setup !== "object") {
     return buildErrorResult({ symbol: symbolKey, timeframe: tfKey, message: "Setup evaluator returned no valid result.", startedAt });
+  }
+
+  if (setup && typeof setup === "object") {
+    if (!setup.market) setup.market = marketOf(ctx._act);
+    if (!setup.technical) setup.technical = techOf(ctx._tech, null);
+    if (!setup.sessionInfo) { const c0 = sessionContext(timestamp, symbolKey); setup.sessionInfo = { headline: c0.label, active: c0.active, overlap: c0.summary.overlap?.key ?? null, relevance: c0.relevance }; }
   }
 
   // never act on stale data (provider outage / lagging feed)
@@ -1063,7 +1147,10 @@ function decide(ctx, opts = {}) {
       reasons: jsonSafe(setup.reasons ?? []), evidence: jsonSafe(setup.evidence ?? []),
       candidateZone: jsonSafe(setup.candidateZone ?? null), levels: jsonSafe(setup.levels ?? null),
       sizing: jsonSafe(setup.sizing ?? null), management: jsonSafe(setup.management ?? null),
-      entryStatus: setup.entryStatus ?? null
+      entryStatus: setup.entryStatus ?? null,
+      market: jsonSafe(setup.market ?? null), technical: jsonSafe(setup.technical ?? null),
+      explanation: jsonSafe(setup.explanation ?? []), session_info: jsonSafe(setup.sessionInfo ?? null),
+      news_risk: jsonSafe(newsInfo)
     }
   };
 }
@@ -1118,17 +1205,23 @@ export async function scanAll(env, options = {}) {
   const concurrency = options.concurrency ?? SCAN_CONCURRENCY;
 
   const session = getTradingSession(nowTs);
-  const strictSession = session === "LONDON_OPEN" || session === "NY_OPEN";
+  const sc0 = sessionSummary(nowTs);
+  // Scan whenever the market is open and at least one session is running; each pair is gated individually
+  // (session suitability, dead zone, news) inside the evaluation.
+  const tradableNow = !sc0.closed && sc0.active.length > 0;
+  const strictSession = tradableNow;
   const q0 = tracker.quota(nowTs);
-  const relaxedActive = q0.relaxedUnlocked && (strictSession || session === "LONDON_MID" || session === "NY_MID");
+  const relaxedActive = q0.relaxedUnlocked && tradableNow;
 
   const out = {
     ok: true, engineVersion: ENGINE_VERSION, session, strictSession, relaxedActive,
+    sessions: { headline: sc0.headline, active: sc0.active, overlap: sc0.overlap?.key ?? null, closed: sc0.closed },
+    ranking: [], best: null, marketCondition: null, markets: {},
     scanned: { symbols: symbols.length, timeframes, combos: symbols.length * timeframes.length },
     quota: q0, signals: [], candidates: [], prices: {}, rejections: {}, errors: [], skipped: null, summary: {}
   };
   if (!strictSession && !relaxedActive) {
-    out.skipped = `Session ${session}: strict tier needs London/NY open; relaxed tier is ${q0.met ? "not needed (quota met)" : "locked"}.`;
+    out.skipped = sc0.closed ? "Forex market closed (weekend)." : `No Forex session is open (${sc0.headline}).`;
     out.processingMs = Date.now() - startedAt;
     return out;
   }
@@ -1173,7 +1266,21 @@ export async function scanAll(env, options = {}) {
   }
 
   const all = [];   // { ctx, result, mode }
-  const base = { tracker, activeSymbols, exposure, account: options.account, htfLevels: options.htfLevels, timestamp: nowTs, slim: true };
+  const base = {
+    tracker, activeSymbols, exposure, account: options.account, htfLevels: options.htfLevels, timestamp: nowTs, slim: true,
+    newsRisk: options.newsRisk, previousConditions: options.previousConditions, blockLowActivity: options.blockLowActivity
+  };
+  // market activity is judged on M15 candles for every timeframe of a pair (a dead zone is a short-term state)
+  for (const ctx of okCtx) {
+    const m15 = bySymTf.get(`${ctx.symbolKey}:M15`);
+    if (m15 && ctx !== m15 && !ctx._act) {
+      if (!m15._act) {
+        const ni = options.newsRisk?.[ctx.symbolKey];
+        m15._act = assessActivity(m15.closedCandles, { quietPrior: sc0.quietPrior, newsActive: !!ni?.active, newsText: ni?.text ?? null, previous: options.previousConditions?.[ctx.symbolKey] ?? null });
+      }
+      ctx._act = m15._act;
+    }
+  }
   const accept = result => {
     result.signal.daily_count = tracker.quota(nowTs).count;
     out.signals.push(result);
@@ -1228,10 +1335,54 @@ export async function scanAll(env, options = {}) {
       reason: result.signal.reasons?.at(-1) ?? null,
       trend: ctx.analysis?.trend ?? null, htf: ctx.htf?.trend ?? null,
       zone: ctx.analysis?.dealingRange?.zone ?? null, price: ctx.chartCandles?.at(-1)?.close ?? null,
-      _i: info(result), _p: tfRank(result.timeframe)
+      condition: result.signal.market?.condition ?? null, _i: info(result), _p: tfRank(result.timeframe), _r: { ctx, result }
     };
   }
-  for (const v of Object.values(out.summary)) { delete v._i; delete v._p; }
+
+  // ---- smart ranking: valid setups first; inside a tier, quality + risk/reward + trend + liquidity/volatility
+  //      + a small session-relevance bonus (max 10 points) - news risk. Session can never lift a weak setup over a stronger one.
+  const rankOne = (sym, ctx, result) => {
+    const sig = result.signal || {}, act = sig.market || {}, tech = sig.technical || {};
+    const found = result.status === "SETUP_FOUND", forming = result.status === "SETUP_FORMING";
+    const score = Number(sig.score) || 0;
+    const quality = found ? 22 + Math.max(0, Math.min(18, ((score - 75) * 18) / 25)) : forming ? 10 + Math.max(0, Math.min(6, ((score - 75) * 6) / 25)) : 0;
+    const lv = sig.levels;
+    let rr = 0;
+    if (lv && finite(lv.entry) !== null && finite(lv.stop_loss) !== null && lv.take_profit?.length) {
+      const rk = Math.abs(lv.entry - lv.stop_loss);
+      rr = rk ? Math.abs(lv.take_profit[lv.take_profit.length - 1] - lv.entry) / rk : 0;
+    }
+    const rrPts = (Math.min(rr, 4) / 4) * 15;
+    const trendPts = finite(tech.adx) !== null ? (Math.min(tech.adx, 40) / 40) * 15 : act.trendStrength != null ? (act.trendStrength / 100) * 15 : 0;
+    const volPts = ((((act.volatilityScore ?? 50) + (act.liquidityScore ?? act.volatilityScore ?? 50)) / 2) / 100) * 15;
+    const relevance = sessionContext(nowTs, sym).relevance;
+    const sessPts = relevance * 10;
+    const ni = options.newsRisk?.[sym];
+    const newsPen = ni?.level === "HIGH" ? -20 : ni?.level === "WATCH" ? -5 : 0;
+    let total = quality + rrPts + trendPts + volPts + sessPts + newsPen;
+    if ((act.dataCondition ?? act.condition) === "DEAD_ZONE") total = Math.min(total, 10);
+    else if ((act.dataCondition ?? act.condition) === "LOW_ACTIVITY") total *= 0.8;
+    if (!found && !forming) total = Math.min(total, 35);
+    return {
+      symbol: sym, timeframe: result.timeframe, status: result.status, direction: sig.direction ?? null,
+      score: sig.score ?? null, quality: sig.quality ?? null, rank: Math.max(0, Math.round(total)),
+      tier: found ? 2 : forming ? 1 : 0, rr: Number(rr.toFixed(1)),
+      condition: act.condition ?? null, conditionLabel: act.label ?? null,
+      trendStrength: tech.trendStrength ?? null, adx: tech.adx ?? null, relevance: Number(relevance.toFixed(2)),
+      news: ni?.level ?? "CLEAR", reason: sig.reasons?.at(-1) ?? null,
+      parts: { quality: Math.round(quality), rr: Math.round(rrPts), trend: Math.round(trendPts), liquidity: Math.round(volPts), session: Math.round(sessPts), news: newsPen }
+    };
+  };
+  out.ranking = Object.entries(out.summary).map(([sym, v]) => rankOne(sym, v._r.ctx, v._r.result))
+    .sort((a, b) => b.tier - a.tier || b.rank - a.rank);
+  out.best = out.ranking.find((r) => r.status === "SETUP_FOUND") ?? null;
+  for (const [sym, v] of Object.entries(out.summary)) {
+    const a = v._r?.result?.signal?.market;
+    if (a) out.markets[sym] = { ...a, trend: v.trend, htf: v.htf, price: v.price };
+  }
+  out.marketCondition = aggregateConditions(Object.values(out.markets), Object.values(options.newsRisk ?? {}).some((x) => x?.active),
+    Object.values(options.newsRisk ?? {}).find((x) => x?.active)?.text ?? null);
+  for (const v of Object.values(out.summary)) { delete v._i; delete v._p; delete v._r; }
 
   // which gate rejects most (tune constants with this)
   const mainMode = strictSession ? "strict" : "relaxed";
