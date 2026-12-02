@@ -9,6 +9,7 @@ import { SYMBOLS } from "./market/symbols.js";
 import { getSignal } from "./engine.js";
 import { getCalendar, newsCheck, upcomingNews, symbolCurrencies, runChat, askAI, buildChatContext } from "./agent.js";
 import { fetchBrief, ruleReport, reasoningMessages, plainReason } from "./analyst.js";
+import { sessionSummary, eatLabel, priorityPairs, SESSIONS } from "./marketclock.js";
 import {
   loadMemory, saveMemory, insights, pairBias, addNote, addQa, removeKnowledge, searchKnowledge,
   pausePair, resumePair, runResearch, headlinesFor, toneFor
@@ -115,6 +116,8 @@ async function getCtx(env, preloaded) {
   const now = Date.now();
   const state = await readState(env);
   const mem = preloaded || await loadMemory(env);
+  let market = null;
+  try { market = JSON.parse((await env.SKY_MEMORY.get("market_state")) || "null"); } catch (_) { /* not written yet */ }
   let cal = { events: [], source: "unavailable" };
   try { cal = await getCalendar(env); } catch (_) { /* optional */ }
   const pending = Array.isArray(state.pending) ? state.pending : [];
@@ -125,7 +128,7 @@ async function getCtx(env, preloaded) {
     if (n.block) blocked[s] = n.reason;
   }
   return {
-    now, state, cal, pending, completed, blocked, mem,
+    now, state, cal, pending, completed, blocked, mem, market,
     lastScan: state.lastScan || null,
     daily: Number(state.tracker?.daily?.[dayKey(now)] ?? 0)
   };
@@ -144,7 +147,7 @@ function detect(msg) {
 
   if (has(/^\s*(hi|hello|hey|yo|good (morning|afternoon|evening))\b/) && t.split(/\s+/).length <= 4) return "greet";
   if (/^\s*ai\s*[:\-]\s*\S/i.test(msg)) return "ai";
-  const first = t.trim().match(/^(remember|note|learn|forget|pause|resume|unpause)\b/);
+  const first = t.trim().match(/^(remember|note|learn|forget|pause|resume|unpause|block|allow)\b/);
   if (first) return first[1] === "unpause" ? "resume" : first[1];
   if (has(/\b(lot size|position size|lots?)\b/) && has(/\d/)) return "calc";
   if (has(/\b(photo|picture|image|drawing|draw|annotated|marked|visual|screenshot)\b/) || has(/\b(show|send|give|open)\b.{0,15}\bchart\b|\bchart (of|for)\b/)) return "image";
@@ -159,6 +162,8 @@ function detect(msg) {
   if (has(/\b(research now|refresh news|update news|fetch news|research the news|do research)\b/)) return "research";
   if (has(/\b(headlines?|sentiment|what'?s happening|what is happening|latest news|market news|news (on|about|for))\b/)) return "headlines";
   if (has(/\bwhat do you know\b|\bdo you remember\b|\bwhat did i tell you\b/)) return "know";
+  if (has(/\b(dead ?zone|market (condition|activity)|how active|quiet market|is the market (quiet|dead|active|slow))\b/)) return "market";
+  if (has(/\b(rank(ing|ings)?|best pairs?|top pairs?|which pair|opportunit(y|ies)|strongest pair)\b/)) return "ranking";
   if (has(/\b(performance|win rate|results?|statistics|stats|how am i doing|net r|profit|losing|losses)\b/) && !has(/\bexplain this signal\b/)) return "perf";
   if (has(/\b(news|calendar|nfp|cpi|fomc|high.impact|red folder|economic)\b/)) return "news";
   if (has(/\b(should i trade|can i trade|safe to trade|good time to trade|trade now|trade today)\b/)) return "should";
@@ -229,7 +234,10 @@ function aHelp() {
     "• explain the latest signal",
     "• performance / win rate",
     "• news today",
-    "• session / when is the next window?",
+    "• session / market clock / when does London open?",
+    "• is it a dead zone? / market condition",
+    "• pair ranking / best opportunity",
+    "• block low activity / allow low activity",
     "• what is an order block? (also sweep, BOS, FVG, premium…)",
     "• lot size EURUSD entry 1.1000 stop 1.0980 balance 1000 risk 1%",
     "• show EURUSD chart / draw the latest trade (a marked picture that explains it)",
@@ -243,43 +251,78 @@ function aHelp() {
   ].join("\n");
 }
 
+const COND_ICON = { DEAD_ZONE: "🔴", LOW_ACTIVITY: "🟠", NORMAL: "🟢", HIGH_ACTIVITY: "🔵", NEWS_VOLATILITY: "🟡" };
+const supported = (list) => list.filter((p) => SYMBOLS[p]);
+
 function aStatus(c) {
-  const s = sessionAt(c.now);
+  const sess = sessionSummary(c.now);
   const act = c.pending.filter((t) => !t.watch && t.entered).length;
   const wait = c.pending.filter((t) => !t.watch && !t.entered).length;
   const watch = c.pending.filter((t) => t.watch).length;
   const lines = [`Sky status · ${eat(c.now)}`];
-  lines.push(`• Session: ${SESSION_TEXT[s]}`);
+  lines.push(`• Session: ${sess.headline}`);
+  const mc = sess.closed ? null : c.market?.condition;
+  if (mc) lines.push(`• Market: ${COND_ICON[mc.condition] || ""} ${mc.label}. ${mc.advice}`);
   lines.push(`• Signals today: ${c.daily} of ${DAILY_TARGET} (a minimum goal, never forced)`);
   lines.push(`• Trades: ${act} active · ${wait} waiting · ${watch} watching`);
   const bl = Object.entries(c.blocked);
   lines.push(bl.length ? `• News pause: ${bl.map(([k, v]) => `${k} (${v})`).join("; ")}` : "• News pause: none");
   const ps = Object.keys(c.mem.pauses || {});
   if (ps.length) lines.push(`• Paused by you: ${ps.join(", ")}`);
-  if (c.lastScan?.at) lines.push(`• Last scan: ${ago(Date.parse(c.lastScan.at))}`);
+  if (c.market?.scan) lines.push(`• Scanner: ${c.market.scan.status}${c.market.scan.reason ? " (" + c.market.scan.reason + ")" : ""}, last run ${ago(Date.parse(c.market.scan.at))}`);
+  else if (c.lastScan?.at) lines.push(`• Last scan: ${ago(Date.parse(c.lastScan.at))}`);
   else lines.push("• Last scan: not recorded yet");
   return lines.join("\n");
 }
 
 function aShould(c) {
-  const s = sessionAt(c.now);
-  const open = s === "LONDON_OPEN" || s === "NY_OPEN";
+  const sess = sessionSummary(c.now);
   const lines = [`Right now · ${eat(c.now)}`];
-  lines.push(`• Session: ${SESSION_TEXT[s]} ${open ? "✅ best time" : "⚠️ quiet"}`);
+  const main = sess.active.includes("LONDON") || sess.active.includes("NEW_YORK");
+  lines.push(`• Session: ${sess.headline} ${sess.closed ? "⛔" : sess.overlap ? "✅ highest liquidity" : main ? "✅" : "⚠️ quieter"}`);
+  const mc = sess.closed ? null : c.market?.condition;
+  if (mc) lines.push(`• Market: ${COND_ICON[mc.condition] || ""} ${mc.label}. ${mc.advice}`);
   const bl = Object.entries(c.blocked);
   lines.push(bl.length ? `• News: avoid ${bl.map(([k]) => k).join(", ")} (${bl[0][1]})` : "• News: clear for all pairs");
+  if (c.market?.warning?.active) lines.push(`• ⚠️ ${c.market.warning.text}`);
   lines.push(`• Signals today: ${c.daily} of ${DAILY_TARGET}`);
   const tradable = c.pending.filter((t) => !t.watch);
   if (tradable.length) lines.push(`• Setups: ${tradable.map((t) => `${t.symbol} ${t.direction} (${phaseOf(t)})`).join(", ")}`);
   else lines.push("• Setups: none confirmed right now");
   let verdict;
-  if (s === "WEEKEND") verdict = "The market is closed. Nothing to trade until Monday.";
-  else if (!open) {
-    const nx = nextOpenWindow(c.now);
-    verdict = `Quiet window, so strict signals are paused. ${nx ? `Next prime window: ${eatDay(nx.t)}.` : ""}`;
-  } else if (tradable.length) verdict = "Only trade the setups Sky lists, at the entry shown, with the stop in place.";
-  else verdict = "Good window, but no setup qualifies yet. Waiting is a valid decision.";
+  if (sess.closed) verdict = `The market is closed. It reopens ${sess.nextMarketOpen ? eatLabel(sess.nextMarketOpen) : "on Monday"}.`;
+  else if (mc?.condition === "DEAD_ZONE") verdict = "DEAD ZONE DETECTED. Wait for better conditions. The scanner resumes by itself when the market wakes up.";
+  else if (mc?.condition === "NEWS_VOLATILITY") verdict = "Major news is close. Exercise additional caution, or wait until it passes.";
+  else if (tradable.length) verdict = "Only trade the setups Sky lists, at the entry shown, with the stop in place.";
+  else verdict = "NO TRADE — WAITING FOR A VALID SETUP.";
   lines.push("", verdict, "Not financial advice.");
+  return lines.join("\n");
+}
+
+function aMarket(c) {
+  const m = c.market;
+  if (!m?.condition) return "I have no market-activity reading yet. It is recorded each time a new 15-minute candle arrives while the market is open.";
+  const lines = [`${COND_ICON[m.condition.condition] || ""} ${m.condition.label}`, m.condition.advice];
+  if (m.condition.reasons?.length) lines.push(...m.condition.reasons.map((r) => `• ${r}`));
+  const pairs = Object.entries(m.pairs || {});
+  if (pairs.length) {
+    lines.push("", "By pair:");
+    for (const [sym, p] of pairs) lines.push(`• ${sym}: ${p.label}${p.reasons?.[0] && p.dataCondition !== "NORMAL" ? " — " + p.reasons[0] : ""}`);
+  }
+  if (m.warning?.active) lines.push("", `⚠️ ${m.warning.text}`);
+  lines.push("", `Measured from real candles ${ago(Date.parse(m.at))}. A quiet clock alone never makes a dead zone. Spread is not measured because the data feed has no bid/ask.`);
+  return lines.join("\n");
+}
+
+function aRanking(c) {
+  const m = c.market;
+  if (!m?.ranking?.length) return "No ranking yet. Pairs are ranked after each scan, once the market is open and not in a dead zone.";
+  const lines = ["Pair ranking (setup quality, risk/reward, trend strength, liquidity, small session bonus, news risk):"];
+  m.ranking.slice(0, 8).forEach((r, i) => {
+    const what = r.status === "SETUP_FOUND" ? `${r.direction} signal` : r.status === "SETUP_FORMING" ? `${r.direction || ""} forming` : "no setup";
+    lines.push(`${i + 1}. ${r.symbol} · ${r.rank} pts · ${what} · ${r.conditionLabel || "—"}${r.news && r.news !== "CLEAR" ? " · news " + r.news : ""}`);
+  });
+  lines.push("", m.best ? `Strongest valid opportunity: ${m.best.symbol} ${m.best.direction} (${m.best.rank} pts).` : "NO TRADE — WAITING FOR A VALID SETUP.");
   return lines.join("\n");
 }
 
@@ -445,13 +488,23 @@ function aNews(c) {
 }
 
 function aSession(c) {
-  const s = sessionAt(c.now);
-  const lines = [`Now: ${SESSION_TEXT[s]} (${eat(c.now)})`];
-  const open = s === "LONDON_OPEN" || s === "NY_OPEN";
-  lines.push(open ? "Strict scanning is active." : "Strict signals are paused; only the relaxed tier can run, and only if you are under the daily target.");
-  const nx = open ? null : nextOpenWindow(c.now);
-  if (nx) lines.push(`Next prime window: ${SESSION_TEXT[nx.s]}, ${eatDay(nx.t)}.`);
-  lines.push("Prime windows: London 08:00–11:00 London time and New York 08:00–11:00 New York time.");
+  const sess = sessionSummary(c.now);
+  const lines = [`Now: ${sess.headline} · ${sess.eat.clock} EAT (Kenya time)`];
+  for (const x of sess.sessions) {
+    const loc = `${String(x.localOpen).padStart(2, "0")}:00–${String(x.localClose).padStart(2, "0")}:00 ${SESSIONS[x.key].tz.split("/")[1].replace("_", " ")} time`;
+    lines.push(x.active
+      ? `🟢 ${x.name}: OPEN, closes ${eatLabel(x.closesAt)} (in ${Math.floor(x.minutesToClose / 60)}h ${x.minutesToClose % 60}m)`
+      : `⚪ ${x.name}: closed, opens ${x.nextOpen ? eatLabel(x.nextOpen) : "—"}`);
+    lines.push(`    hours ${loc}`);
+  }
+  if (sess.overlap) lines.push("", `🔥 ${sess.overlap.name} is on until ${eatLabel(sess.overlap.end)}. ${sess.overlap.note}`);
+  else {
+    const nx = sess.overlaps.filter((o) => o.start).sort((a, b) => a.start - b.start)[0];
+    if (nx) lines.push("", `Next overlap: ${nx.name} at ${eatLabel(nx.start)} to ${eatLabel(nx.end)}.`);
+  }
+  if (sess.closed) lines.push(`The Forex market is closed. It reopens ${eatLabel(sess.nextMarketOpen)}.`);
+  else if (sess.active.length) lines.push("", `Priority pairs now: ${supported(priorityPairs(sess.active)).join(", ") || "none supported"}. These get extra attention, but every supported pair is still analysed.`);
+  lines.push("Daylight saving (Australia, UK, US) is applied automatically.");
   return lines.join("\n");
 }
 
@@ -607,6 +660,17 @@ async function aForget(env, c, msg, auth) {
   if (!gone.length) return `I couldn't find anything matching "${key}". Say "notes" to see what I have.`;
   await saveMemory(env, c.mem);
   return `Forgot ${gone.length} item(s): ${gone.map((x) => x.id).join(", ")}.`;
+}
+
+async function aSetting(env, c, msg, auth, block) {
+  if (!auth) return NEED_KEY;
+  if (/low.?activity/i.test(msg)) {
+    c.mem.settings = { ...(c.mem.settings || {}), blockLowActivity: block };
+    await saveMemory(env, c.mem);
+    return block ? "Done. Sky will no longer take signals when the market is in LOW ACTIVITY. Dead zones are always blocked."
+      : "Done. Low-activity signals are allowed again, shown as B-grade with half risk.";
+  }
+  return 'Say "block low activity" or "allow low activity".';
 }
 
 async function aPause(env, c, msg, auth, pause) {
@@ -790,6 +854,10 @@ export async function runBrain(env, message, opts = {}) {
     case "notes": return { reply: aNotes(c) };
     case "know": return { reply: aKnow(c, msg) };
     case "export": return { reply: aExport(c) };
+    case "market": return { reply: aMarket(c) };
+    case "ranking": return { reply: aRanking(c) };
+    case "block": return { reply: await aSetting(env, c, msg, auth, true) };
+    case "allow": return { reply: await aSetting(env, c, msg, auth, false) };
     case "image": return { reply: aImage(c, msg) };
     case "ai": {
       if (!aiConfigured(env)) return { reply: "No AI service is connected. Add a GEMINI_API_KEY or GROQ_API_KEY in Cloudflare to switch this on." };
