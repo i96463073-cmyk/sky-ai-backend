@@ -14,6 +14,10 @@ const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; 
 
 // ---------- plain-language reasons (shared with the brain and the pictures) ----------
 const REASONS = [
+  [/dead zone detected/i, "DEAD ZONE DETECTED: the market is too quiet and directionless to trade safely. Sky waits for better conditions."],
+  [/no suitable session/i, "No suitable session is open right now (London and New York all session, Tokyo and Sydney only for their priority pairs)."],
+  [/low activity and you chose/i, "Market activity is low and you chose to block low-activity signals."],
+  [/moving averages, macd and rsi all point against/i, "Moving averages, MACD and RSI all point against this direction."],
   [/outside prime|not allowed in|session .* not allowed/i, "It's outside the trading windows (London and New York open)."],
   [/higher-timeframe trend unavailable/i, "The higher timeframe has no clear trend, or its data could not be loaded."],
   [/conflicts with HTF/i, "The trend on this timeframe disagrees with the higher timeframe."],
@@ -60,6 +64,14 @@ export function buildBrief(symbol, tf, payload) {
     symbol, timeframe: tf, price: r(price), atr: r(atr), atrPips: atr ? Number((atr / ps).toFixed(1)) : null,
     trend: a.trend || "unknown", higherTimeframe: payload.htf?.timeframe || null, higherTimeframeTrend: payload.htf?.trend || null,
     session: sig.session || null,
+    sessionInfo: sig.session_info || null,
+    marketCondition: sig.market ? { label: sig.market.label, advice: sig.market.advice, reasons: (sig.market.reasons || []).slice(0, 3), metrics: sig.market.metrics } : null,
+    indicators: sig.technical ? {
+      rsi: sig.technical.rsi, macdHist: sig.technical.macdHist, macdCross: sig.technical.macdCross, emaTrend: sig.technical.emaTrend,
+      adx: sig.technical.adx, trendStrength: sig.technical.trendStrength, patterns: (sig.technical.patterns || []).map((p) => p.name),
+      agree: sig.technical.agreement?.agree ?? null, oppose: sig.technical.agreement?.oppose ?? null
+    } : null,
+    newsRisk: sig.news_risk || null,
     range: rg ? {
       low: r(rg.low), high: r(rg.high), equilibrium: r(rg.equilibrium),
       zone: rg.zone || (price === null ? null : price > rg.equilibrium ? "premium" : price < rg.equilibrium ? "discount" : "equilibrium"),
@@ -123,6 +135,15 @@ export function ruleReport(b, extras = {}) {
   }
   const ls = b.sweeps.at(-1);
   if (ls) L.push(`Liquidity: price swept ${ls.direction === "bullish" ? "the lows" : "the highs"} at ${fx(ls.level)} ${ls.candlesAgo} candles ago, a ${ls.direction} sign.`);
+
+  // market activity and indicators (real calculations)
+  if (b.marketCondition) L.push(`Market condition: ${b.marketCondition.label}. ${b.marketCondition.advice}${b.marketCondition.reasons?.length ? " " + b.marketCondition.reasons[0] : ""}`);
+  if (b.indicators) {
+    const i = b.indicators;
+    L.push(`Indicators: RSI ${i.rsi ?? "—"}, MACD histogram ${i.macdHist === null || i.macdHist === undefined ? "—" : i.macdHist > 0 ? "positive" : "negative"}${i.macdCross ? " (" + i.macdCross + " cross)" : ""}, moving averages ${i.emaTrend}, trend strength ${i.trendStrength || "—"}${i.adx ? " (ADX " + i.adx + ")" : ""}.` +
+      `${i.agree !== null && (b.trend === "bullish" || b.trend === "bearish") ? ` ${i.agree} agree and ${i.oppose} oppose the ${b.trend} bias.` : ""}${i.patterns?.length ? " Candle pattern: " + i.patterns.join(", ") + "." : ""}`);
+  }
+  if (b.newsRisk && b.newsRisk.level && b.newsRisk.level !== "CLEAR") L.push(`News risk: ${b.newsRisk.level} (${b.newsRisk.text}).`);
 
   // location
   if (b.range) {
