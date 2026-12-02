@@ -68,6 +68,25 @@ function dayKey(ms) {
 // ============================================
 // 1. ECONOMIC CALENDAR NEWS FILTER
 // ============================================
+// ---------- what kind of release is it? ----------
+const CATEGORY_RULES = [
+  ["CORE_CPI", /core cpi|core consumer price/i, "Core CPI"],
+  ["CPI", /\bcpi\b|consumer price/i, "CPI"],
+  ["NFP", /non-?farm|\bnfp\b|payroll/i, "NFP"],
+  ["FOMC", /fomc|federal funds/i, "FOMC"],
+  ["RATE", /interest rate|rate decision|rate statement|cash rate|bank rate|policy rate|monetary policy (statement|decision)|refinancing rate/i, "Interest rate decision"],
+  ["GDP", /\bgdp\b|gross domestic/i, "GDP"],
+  ["UNEMPLOYMENT", /unemployment|jobless|employment change|claimant/i, "Unemployment / jobs"],
+  ["RETAIL", /retail sales/i, "Retail sales"],
+  ["SPEECH", /speaks|speech|testifies|press conference|\bgov(ernor)?\b|\bchair\b|\bpresident\b/i, "Central bank speech"]
+];
+export function categorize(title) {
+  for (const [key, re] of CATEGORY_RULES) if (re.test(title)) return key;
+  return "OTHER";
+}
+export const categoryLabel = (key) => CATEGORY_RULES.find((r) => r[0] === key)?.[2] ?? "Other";
+const isMajor = (e) => e.category && e.category !== "OTHER" && (e.impact === "High" || e.impact === "Medium");
+
 function normalizeEvents(raw) {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -77,9 +96,11 @@ function normalizeEvents(raw) {
       impact: String(e?.impact ?? "").trim(),
       timeMs: Date.parse(e?.date),
       forecast: String(e?.forecast ?? ""),
-      previous: String(e?.previous ?? "")
+      previous: String(e?.previous ?? ""),
+      actual: String(e?.actual ?? "")
     }))
-    .filter((e) => e.title && Number.isFinite(e.timeMs));
+    .filter((e) => e.title && Number.isFinite(e.timeMs))
+    .map((e) => ({ ...e, category: categorize(e.title) }));
 }
 
 /** Returns { events, source: "live" | "cache" | "stale-cache" | "unavailable", fetchedAt } and never throws. */
@@ -146,18 +167,64 @@ export function newsCheck(events, symbol, nowMs, opts = {}) {
 }
 
 /** High-impact events in the next `hours`, formatted for the app's news list. */
-export function upcomingNews(events, nowMs, hours = 24, limit = 8) {
+/** Releases for the calendar: every High-impact event, plus Medium ones that are a major type. Times are Kenya time. */
+export function upcomingNews(events, nowMs, hours = 24, limit = 10) {
   return (events || [])
-    .filter((e) => e.impact === "High" && e.timeMs >= nowMs - 30 * 60000 && e.timeMs <= nowMs + hours * 3600000)
+    .filter((e) => (e.impact === "High" || (e.impact === "Medium" && isMajor(e))) && e.timeMs >= nowMs - 60 * 60000 && e.timeMs <= nowMs + hours * 3600000)
     .sort((a, b) => a.timeMs - b.timeMs)
     .slice(0, limit)
     .map((e) => ({
       title: e.title,
       currency: e.currency,
-      impact: "High",
+      impact: e.impact,
+      category: e.category,
+      category_label: categoryLabel(e.category),
       time: eatLabel(e.timeMs),
+      time_ms: e.timeMs,
+      minutes_until: Math.round((e.timeMs - nowMs) / 60000),
+      previous: e.previous || "",          // empty = the feed did not provide it; never filled in by us
+      forecast: e.forecast || "",
+      actual: e.actual || "",
+      released: !!e.actual,
       source: "ForexFactory"
     }));
+}
+
+/**
+ * News risk for one pair. HIGH = a high-impact release for either currency is within 60 minutes before
+ * or 30 minutes after (volatility can spike). WATCH = one is 1 to 3 hours away. Never invented: no event, no risk.
+ */
+export function newsRisk(events, symbol, nowMs) {
+  const ccys = symbolCurrencies(symbol);
+  let best = null;
+  for (const e of events || []) {
+    if (!ccys.includes(e.currency) || e.impact !== "High") continue;
+    const mins = Math.round((e.timeMs - nowMs) / 60000);
+    let level = null;
+    if (mins <= 60 && mins >= -30) level = "HIGH";
+    else if (mins > 60 && mins <= 180) level = "WATCH";
+    if (!level) continue;
+    if (!best || (level === "HIGH" && best.level !== "HIGH") || (level === best.level && Math.abs(mins) < Math.abs(best.minutes))) {
+      best = { level, active: level === "HIGH", minutes: mins, event: e };
+    }
+  }
+  if (!best) return { level: "CLEAR", active: false, text: "No high-impact release near." };
+  const e = best.event, m = best.minutes;
+  const when = m >= 0 ? (m >= 60 ? `in ${Math.floor(m / 60)}h ${m % 60}m` : `in ${m} min`) : `${-m} min ago`;
+  return { level: best.level, active: best.active, minutes: m, text: `${e.currency} ${e.title} ${when}`, category: e.category, time: eatLabel(e.timeMs) };
+}
+
+/** Market-wide warning: any High-impact release (supported currencies) due within the next 60 minutes. */
+export function dangerWarning(events, nowMs, currencies = ["USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF"]) {
+  const hot = (events || []).filter((e) => e.impact === "High" && currencies.includes(e.currency) && e.timeMs - nowMs <= 60 * 60000 && e.timeMs - nowMs >= -30 * 60000)
+    .sort((a, b) => a.timeMs - b.timeMs);
+  if (!hot.length) return { active: false, text: null, events: [] };
+  const e = hot[0], m = Math.round((e.timeMs - nowMs) / 60000);
+  return {
+    active: true,
+    text: `Dangerous volatility possible: ${e.currency} ${e.title} ${m >= 0 ? "in " + m + " min" : -m + " min ago"}.`,
+    events: hot.slice(0, 4).map((x) => ({ title: x.title, currency: x.currency, time: eatLabel(x.timeMs) }))
+  };
 }
 
 // ============================================
