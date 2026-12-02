@@ -7,7 +7,9 @@ import {
   fetchMarketCached,
   DEFAULT_CANDLE_LIMIT
 } from "./engine.js";
-import { getCalendar, newsCheck, upcomingNews } from "./agent.js";
+import { getCalendar, newsCheck, upcomingNews, newsRisk, dangerWarning } from "./agent.js";
+import { sessionSummary } from "./marketclock.js";
+import { assessActivity, aggregateConditions } from "./activity.js";
 import { handleBrainChat } from "./brain.js";
 import { loadMemory, saveMemory, learnFromTrades, runResearch } from "./memory.js";
 
@@ -270,20 +272,24 @@ function buildSignalMessage(trade, kind) {
     `${buy ? "🟢" : "🔴"} <b>${trade.direction} ${esc(s)}</b> · ${esc(trade.timeframe)}` +
       (trade.session && trade.session !== "UNKNOWN" ? ` · ${esc(String(trade.session).replace(/_/g, " "))}` : ""),
     `🏅 Grade: <b>${esc(trade.quality)}</b>` + (trade.score !== null ? ` · Score ${trade.score}/100` : ""),
-    trade.tier === "RELAXED" ? "⚠️ <b>Lower-confidence (B-grade).</b> Use half your normal risk." : null,
+    trade.tier === "RELAXED" || trade.quality === "B-GRADE" ? "⚠️ <b>Lower-confidence (B-grade).</b> Use half your normal risk." : null,
+    trade.session_name ? `🌍 Session: <b>${esc(trade.session_name)}</b> · Market: <b>${esc(trade.market_condition ?? "—")}</b>` : null,
+    trade.news_risk && trade.news_risk.level && trade.news_risk.level !== "CLEAR"
+      ? `📰 News risk: <b>${esc(trade.news_risk.level)}</b> · ${esc(clip(trade.news_risk.text, 90))}` : "📰 News risk: <b>clear</b>",
     "━━━━━━━━━━━━━━━━━━",
     `📍 <b>Entry:</b> <code>${fmt(s, trade.entry)}</code>`,
     `🛑 <b>Stop Loss:</b> <code>${fmt(s, trade.stop_loss)}</code>  (−${pipsBetween(s, trade.entry, trade.stop_loss)} pips)`,
     ...tpLines,
     `⚖️ <b>Max R:R:</b> 1:${finalR.toFixed(1)}`,
     `📋 <b>Plan:</b> ${esc(planText(trade))}`,
+    trade.valid_until ? `⏳ <b>Valid until:</b> ${eatStamp(trade.valid_until)}${trade.watch ? "" : " (if not filled)"}` : null,
     "━━━━━━━━━━━━━━━━━━",
     statusLine(trade)
   ];
 
   if (trade.is_sd) lines.push("🏷 <b>Supply/Demand zone confirmed</b>");
 
-  const why = [...(trade.confluence || []), ...(trade.reasons || [])]
+  const why = [...(trade.explanation?.length ? trade.explanation : trade.confluence || []), ...(trade.explanation?.length ? [] : trade.reasons || [])]
     .map((x) => clip(x, 110))
     .filter(Boolean);
   const uniqueWhy = [...new Set(why)].slice(0, 6);
@@ -397,7 +403,17 @@ function buildTrade(res, symbol, tf) {
     watch: isWatch,
     entered: !isWatch && entryStatus === "CONFIRMED_ENTRY",
     entryStatus,
-    session: sig.session || "UNKNOWN"
+    session: sig.session || "UNKNOWN",
+    instrument: SYMBOLS[symbol]?.name ?? symbol,
+    session_name: sig.session_info?.headline ?? null,
+    market_condition: sig.market?.label ?? null,
+    condition_key: sig.market?.condition ?? null,
+    news_risk: sig.news_risk ?? null,
+    explanation: Array.isArray(sig.explanation) ? sig.explanation : [],
+    technical: sig.technical ?? null,
+    rr_tp1: Number((Math.abs(tps[0] - entry) / Math.abs(entry - sl)).toFixed(2)),
+    rr_max: Number((Math.abs(tps[tps.length - 1] - entry) / Math.abs(entry - sl)).toFixed(2)),
+    valid_until: new Date(Date.now() + (isWatch ? 12 : 4) * (CONFIG.tfMs[tf] ?? CONFIG.candleMs)).toISOString()
   };
 }
 
@@ -620,14 +636,20 @@ export default {
 
     // ---------- 2b. NEWS FILTER (economic calendar; cached in KV) ----------
     const newsBlocked = {};
+    const newsRiskMap = {};
+    let warning = { active: false, text: null, events: [] };
+    let calSource = "not checked";
     if (shouldScan) try {
       const cal = await getCalendar(env);
+      calSource = cal.source;
       if (cal.events.length) {
         for (const s of SYMBOL_LIST) {
           const n = newsCheck(cal.events, s, nowMs, { beforeMin: CONFIG.newsBeforeMin, afterMin: CONFIG.newsAfterMin });
           if (n.block) newsBlocked[s] = n.reason;
+          newsRiskMap[s] = newsRisk(cal.events, s, nowMs);
         }
-        news = upcomingNews(cal.events, nowMs, 24, 8);   // shown in the app's news list
+        warning = dangerWarning(cal.events, nowMs);
+        news = upcomingNews(cal.events, nowMs, 24, 10);   // shown in the app's calendar
       } else {
         console.warn(`News calendar unavailable (${cal.source}); signals are NOT being blocked for news.`);
       }
@@ -636,12 +658,40 @@ export default {
     }
     if (Object.keys(newsBlocked).length) console.log("News block:", JSON.stringify(newsBlocked));
 
+    // ---------- 2c. MARKET ACTIVITY: dead zone detection from the price candles we already fetched ----------
+    const sess = sessionSummary(nowMs);
+    const activityBySym = {};
+    const previousConditions = {};
+    let marketCond = null;
+    if (shouldScan) {
+      let prevMarket = null;
+      try { prevMarket = JSON.parse((await env.SKY_MEMORY.get("market_state")) || "null"); } catch (_) { /* first run */ }
+      for (const s of SYMBOL_LIST) {
+        previousConditions[s] = prevMarket?.pairs?.[s]?.dataCondition ?? null;
+        const cs = (candlesBySymbol[s] || []).filter((c) => c && c.closed === true);
+        if (!cs.length) continue;
+        activityBySym[s] = assessActivity(cs, {
+          quietPrior: sess.quietPrior, newsActive: !!newsRiskMap[s]?.active, newsText: newsRiskMap[s]?.text ?? null, previous: previousConditions[s]
+        });
+      }
+      const hot = Object.values(newsRiskMap).find((x) => x?.active);
+      marketCond = aggregateConditions(Object.values(activityBySym), !!hot, hot?.text ?? null);
+    }
+    // the market-wide dead zone / weekend pauses the heavy scan; it resumes by itself when conditions improve
+    const scanPause = sess.closed ? "Forex market closed (weekend)."
+      : marketCond?.condition === "DEAD_ZONE" ? "DEAD ZONE DETECTED across the market. Waiting for better conditions." : null;
+
     // ---------- 3. SCAN ALL PAIRS FOR NEW SIGNALS / UPGRADE WATCHLIST ----------
     const lockedTrades = active.filter((t) => !t.watch);
     const lockedSymbols = new Set(lockedTrades.map((t) => t.symbol.toUpperCase()));
     let paused = new Set();   // pairs you paused in chat
+    let blockLowActivity = false;
     if (shouldScan) {
-      try { paused = new Set(Object.keys((await loadMemory(env)).pauses || {})); } catch (_) { /* optional */ }
+      try {
+        const memCfg = await loadMemory(env);
+        paused = new Set(Object.keys(memCfg.pauses || {}));
+        blockLowActivity = !!memCfg.settings?.blockLowActivity;
+      } catch (_) { /* optional */ }
     }
     const eligible = SYMBOL_LIST.filter(
       (s) => !lockedSymbols.has(s) && !newsBlocked[s] && !paused.has(s) && !(cooldowns[s] && Date.parse(cooldowns[s]) > nowMs)
@@ -649,7 +699,7 @@ export default {
 
     let scan = null;
     let scanFailed = false;
-    if (shouldScan && eligible.length) {
+    if (shouldScan && eligible.length && !scanPause) {
       try {
         scan = await scanAll(env, {
           symbols: eligible,
@@ -658,7 +708,10 @@ export default {
           activeSymbols: [...lockedSymbols],
           openTrades: lockedTrades.map((t) => ({ symbol: t.symbol, direction: t.direction })),
           marketCache,
-          timestamp: nowMs
+          timestamp: nowMs,
+          newsRisk: newsRiskMap,
+          previousConditions,
+          blockLowActivity
         });
         if (scan.skipped) console.log("Scan skipped:", scan.skipped);
         else console.log(`Scan done: ${scan.signals.length} signal(s), ${scan.candidates.length} candidate(s), quota ${scan.quota.count}/${scan.quota.target}`);
@@ -687,6 +740,39 @@ export default {
       };
     }
 
+    // ---------- 3b. MARKET STATE for the dashboard (one KV write per new candle) ----------
+    if (shouldScan) {
+      try {
+        const pairs = {};
+        for (const s of SYMBOL_LIST) {
+          const a = scan?.markets?.[s] ?? activityBySym[s];
+          if (!a) continue;
+          const summ = lastScan?.summary?.[s];
+          pairs[s] = {
+            condition: a.condition, dataCondition: a.dataCondition ?? a.condition, label: a.label, advice: a.advice, reasons: a.reasons,
+            metrics: a.metrics, volatilityScore: a.volatilityScore, liquidityScore: a.liquidityScore, trendStrength: a.trendStrength,
+            trend: a.trend ?? summ?.trend ?? null, htf: a.htf ?? summ?.htf ?? null, price: a.price ?? candlesBySymbol[s]?.at(-1)?.close ?? null,
+            news: newsRiskMap[s]?.level ?? "CLEAR", newsText: newsRiskMap[s]?.text ?? null,
+            status: summ?.status ?? null, direction: summ?.direction ?? null
+          };
+        }
+        const mc = sess.closed ? null : (scan?.marketCondition ?? marketCond);
+        const marketState = {
+          at: nowIso, newestCandle, nextCandleAt: newestCandle + CONFIG.candleMs,
+          condition: mc ? { condition: mc.condition, label: mc.label, advice: mc.advice, counts: mc.counts, reasons: mc.reasons } : null,
+          pairs, ranking: scan?.ranking ?? [], best: scan?.best ?? null,
+          scan: {
+            status: sess.closed ? "MARKET CLOSED" : scanPause ? "PAUSED: DEAD ZONE" : scanFailed ? "ERROR" : scan ? "ACTIVE" : eligible.length ? "WAITING" : "ACTIVE (all pairs busy)",
+            reason: scanPause ?? scan?.skipped ?? null, at: nowIso, symbols: SYMBOL_LIST.length, signals: scan?.signals?.length ?? 0, quota: scan?.quota ?? null
+          },
+          warning, news, calendar: calSource
+        };
+        await env.SKY_MEMORY.put("market_state", JSON.stringify(marketState));
+      } catch (e) {
+        console.error("market_state save failed:", e);
+      }
+    }
+
     for (const res of scan?.candidates ?? []) {
       const symbol = res.symbol;
       if (!symbol || lockedSymbols.has(symbol)) continue;
@@ -704,6 +790,8 @@ export default {
             confidence: best.confidence, confidence_pct: best.confidence_pct, score: best.score,
             timeframe: best.timeframe, entryStatus: best.entryStatus,
             confluence: best.confluence, reasons: best.reasons, breakdown: best.breakdown, evidence: best.evidence, zone: best.zone,
+            explanation: best.explanation, market_condition: best.market_condition, condition_key: best.condition_key, news_risk: best.news_risk,
+            technical: best.technical, session_name: best.session_name, valid_until: best.valid_until, rr_tp1: best.rr_tp1, rr_max: best.rr_max,
             updated_at: nowIso
           });
           continue;
