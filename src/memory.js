@@ -27,7 +27,8 @@ const DEFAULT_FEEDS = [
 const bucket = () => ({ n: 0, w: 0, l: 0, r: 0 });
 const empty = () => ({
   v: 1, updatedAt: null, seen: [],
-  stats: { total: bucket(), byPair: {}, byDir: {}, byTf: {}, byGrade: {}, bySession: {}, byHour: {} },
+  stats: { total: bucket(), byPair: {}, byDir: {}, byTf: {}, byGrade: {}, bySession: {}, byHour: {}, byCondition: {}, bySessionName: {} },
+  settings: { blockLowActivity: false },
   notes: [], qa: [], pauses: {},
   research: { at: null, sources: 0, headlines: {}, tone: {}, errors: [] }
 });
@@ -43,6 +44,7 @@ export async function loadMemory(env) {
       ...base, ...m,
       stats: { ...base.stats, ...(m.stats || {}), total: { ...bucket(), ...(m.stats?.total || {}) } },
       research: { ...base.research, ...(m.research || {}) },
+      settings: { ...base.settings, ...(m.settings || {}) },
       seen: Array.isArray(m.seen) ? m.seen : [],
       notes: Array.isArray(m.notes) ? m.notes : [],
       qa: Array.isArray(m.qa) ? m.qa : [],
@@ -98,6 +100,8 @@ export function learnFromTrades(mem, trades) {
     add(s.byGrade, t.quality || t.tier, rr, t.result);
     add(s.bySession, t.session, rr, t.result);
     add(s.byHour, eatHour(t.created_at), rr, t.result);
+    add(s.byCondition, t.condition_key, rr, t.result);
+    add(s.bySessionName, t.session_name, rr, t.result);
     mem.seen.push(t.id);
     added++;
   }
@@ -124,7 +128,9 @@ export function insights(mem) {
     ["direction", mem.stats.byDir, (k) => k],
     ["session", mem.stats.bySession, nice],
     ["grade", mem.stats.byGrade, (k) => k],
-    ["timeframe", mem.stats.byTf, (k) => k]
+    ["timeframe", mem.stats.byTf, (k) => k],
+    ["market condition", mem.stats.byCondition, (k) => nice(k)],
+    ["trading session", mem.stats.bySessionName, (k) => k]
   ];
   for (const [name, map, label] of dims) {
     const rows = Object.entries(map).filter(([, b]) => b.n >= MIN_SAMPLE).sort((a, b) => exp(b[1]) - exp(a[1]));
@@ -146,6 +152,13 @@ export function insights(mem) {
         text: `${sym} has lost ${sr(b.r)} over ${b.n} trades (${pct(b)}% wins). Say "pause ${sym}" to stop new signals on it.`
       });
     }
+  }
+  const low = mem.stats.byCondition?.LOW_ACTIVITY;
+  if (low && low.n >= 10 && exp(low) <= -0.25 && !mem.settings?.blockLowActivity) {
+    out.suggestions.push({
+      symbol: null,
+      text: `Signals taken in LOW ACTIVITY markets have lost ${sr(low.r)} over ${low.n} trades. Say "block low activity" to stop taking them.`
+    });
   }
   return out;
 }
@@ -363,6 +376,7 @@ export function exportBrain(mem) {
     notes: mem.notes.slice(-20).map((n) => ({ id: n.id, text: n.text })),
     qa: mem.qa.slice(-20).map((q) => ({ id: q.id, q: q.q, a: q.a })),
     pauses: Object.keys(mem.pauses),
+    settings: mem.settings || {},
     research: { at: mem.research.at, headlines, tone: mem.research.tone || {} }
   };
 }
