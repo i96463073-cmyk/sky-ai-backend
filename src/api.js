@@ -5,8 +5,9 @@ import { ENGINE_VERSION, getClosedCandles, getSignal } from "./engine.js";
 import { loadMemory, exportBrain } from "./memory.js";
 import { renderExplainSvg } from "./chartimage.js";
 import { plainReason } from "./analyst.js";
+import { sessionSummary, eatLabel, priorityPairs, SESSIONS } from "./marketclock.js";
 
-export const API_VERSION = "signals-api-0.8.0";
+export const API_VERSION = "signals-api-1.0.0";
 
 // "Signals today" counter. Must match the engine's daily target and day boundary (EAT).
 const DAILY_TARGET = 3;
@@ -191,6 +192,46 @@ export async function handleApi(request, env = {}) {
     } catch (e) {
       return fail(500, "CHART_FAIL", String(e?.message || e));
     }
+  }
+
+  // Everything the dashboard needs: DST-correct sessions (Kenya time), overlaps, market activity, dead zone,
+  // pair ranking, best opportunity, scanner status and the economic calendar. Cheap: one KV read.
+  if (url.pathname === "/api/market") {
+    if (!env.SKY_MEMORY) return fail(500, "NO_DB", "Database not configured");
+    let m = null;
+    try { m = JSON.parse((await env.SKY_MEMORY.get("market_state")) || "null"); } catch (_) { /* not written yet */ }
+    const now = Date.now();
+    const sess = sessionSummary(now);
+    const supportedOnly = (list) => list.filter((p) => SYMBOLS[p]);
+    const sessions = sess.sessions.map((x) => ({
+      key: x.key, name: x.name, active: x.active, local_open: x.localOpen, local_close: x.localClose, tz: x.tz,
+      opens_at: x.nextOpen, opens_label: x.nextOpen ? eatLabel(x.nextOpen) : null,
+      opened_label: x.active && x.opensAt ? eatLabel(x.opensAt) : null,
+      closes_at: x.closesAt, closes_label: x.closesAt ? eatLabel(x.closesAt) : null,
+      minutes_to_open: x.minutesToOpen, minutes_to_close: x.minutesToClose,
+      priority_pairs: supportedOnly(SESSIONS[x.key].priority), priority_not_enabled: SESSIONS[x.key].priority.filter((p) => !SYMBOLS[p])
+    }));
+    const overlaps = sess.overlaps.map((o) => ({
+      key: o.key, name: o.name, note: o.note, active: o.active,
+      start_label: o.start ? eatLabel(o.start) : null, end_label: o.end ? eatLabel(o.end) : null,
+      minutes_left: o.minutesLeft, minutes_to_start: o.minutesToStart
+    }));
+    return reply({
+      ok: true, api_version: API_VERSION, engine_version: ENGINE_VERSION,
+      now_ms: now, eat: { clock: sess.eat.clock, date: sess.eat.date },
+      headline: sess.headline, closed: sess.closed,
+      next_market_open_label: sess.nextMarketOpen ? eatLabel(sess.nextMarketOpen) : null,
+      active: sess.active, sessions, overlaps,
+      overlap: sess.overlap ? overlaps.find((o) => o.key === sess.overlap.key) : null,
+      upcoming: sess.upcoming.map((u) => ({ key: u.key, name: u.name, opens_label: eatLabel(u.opensAt), minutes_to_open: u.minutesToOpen })),
+      quiet_prior: sess.quietPrior,
+      priority_pairs: supportedOnly(priorityPairs(sess.active)),
+      market: m?.condition ?? null, pairs: m?.pairs ?? {}, ranking: m?.ranking ?? [], best: m?.best ?? null,
+      scan: m?.scan ?? null, warning: m?.warning ?? { active: false, text: null, events: [] },
+      news: m?.news ?? [], calendar: m?.calendar ?? null, state_at: m?.at ?? null,
+      no_trade_text: "NO TRADE — WAITING FOR A VALID SETUP.",
+      notes: ["Spread is not measured: the data feed has no bid/ask.", "News 'actual' values appear only when the calendar feed provides them."]
+    });
   }
 
   // Marked-up, explained trade picture (SVG). /api/explain-image?id=<trade id>  or  ?symbol=EURUSD&tf=M15 for a market map.
