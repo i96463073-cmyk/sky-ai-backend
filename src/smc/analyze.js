@@ -1,4 +1,3 @@
-
 import { DEFAULTS, ENGINE_VERSION } from "./config.js";
 import { computeAtr } from "./atr.js";
 import { detectSwings } from "./swings.js";
@@ -150,7 +149,8 @@ export function analyze(allCandles, tfKey, userConfig = {}) {
       activeNow: sessionsAt(last.time, cfg),
       asia: sessionRange(candles, "asia", tf.ms, cfg),
       london: sessionRange(candles, "london", tf.ms, cfg),
-      newyork: sessionRange(candles, "newyork", tf.ms, cfg)
+      newyork: sessionRange(candles, "newyork", tf.ms, cfg),
+      sydney: sessionRange(candles, "sydney", tf.ms, cfg)
     }
   };
 }
