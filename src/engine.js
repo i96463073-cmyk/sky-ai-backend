@@ -18,9 +18,20 @@ import { technicalSnapshot, technicalAgreement } from "./indicators.js";
 // ######################################################
 const MAX_EVENT_AGE = 30;
 const MAX_SWEEP_AGE = 25;
-const MIN_STOP_ATR = 1.5;
-const MAX_STOP_ATR = 3.0;
+const MIN_STOP_ATR = 1.5;            // legacy floor: still used when volatility is high, extreme or unknown
+const MAX_STOP_ATR = 3.0;            // legacy cap: strict profile, and every profile when volatility is not calm
+const MIN_STOP_ATR_CALM = 1.2;       // floor when volatility is low/normal for THIS pair and timeframe
+const RELAXED_MAX_STOP_ATR_CALM = 3.5; // relaxed-profile cap, only when volatility is low/normal
 const STOP_BUFFER_ATR = 0.2;
+
+// Volatility regime = this pair's current ATR(14) divided by the median of its own last 100 ATR values.
+// Ratios are relative to the instrument's own history, so Gold, majors and crosses use the same numbers.
+const VOL_ATR_PERIOD = 14;
+const VOL_LOOKBACK = 100;
+const VOL_MIN_SAMPLES = 40;          // ATR values needed before a regime is trusted
+const VOL_LOW = 0.7;
+const VOL_HIGH = 1.5;
+const VOL_EXTREME = 2.2;
 const TP_R_MULTIPLES = [2, 3, 4];
 const MIN_TP1_R = 1.5;               // after capping by obstacles, TP1 must still be >= 1.5R
 const USE_PREVIOUS_LEVELS = true;    // cap targets at the previous day/week high (buys) or low (sells)
@@ -73,6 +84,42 @@ const techOf = (t, ag) => (t?.ok ? {
   adx: finite(t.adx) === null ? null : Number(t.adx.toFixed(1)), trendStrength: t.trendStrength,
   patterns: (t.patterns ?? []).slice(0, 3), agreement: ag ?? null
 } : null);
+
+// Wilder ATR series -> current ATR vs its own median. Returns { state, ratio }.
+// state: "low" | "normal" | "high" | "extreme" | "unknown" (unknown = too little data; callers use legacy limits).
+export function volatilityRegime(candles) {
+  const unknown = { state: "unknown", ratio: null };
+  if (!Array.isArray(candles) || candles.length < VOL_ATR_PERIOD + VOL_MIN_SAMPLES + 1) return unknown;
+  const trs = [];
+  for (let i = 1; i < candles.length; i++) {
+    const h = Number(candles[i].high), l = Number(candles[i].low), pc = Number(candles[i - 1].close);
+    const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+    if (!Number.isFinite(tr)) return unknown;
+    trs.push(tr);
+  }
+  if (trs.length < VOL_ATR_PERIOD + VOL_MIN_SAMPLES) return unknown;
+  let a = trs.slice(0, VOL_ATR_PERIOD).reduce((t, v) => t + v, 0) / VOL_ATR_PERIOD;
+  const series = [a];
+  for (let i = VOL_ATR_PERIOD; i < trs.length; i++) {
+    a = (a * (VOL_ATR_PERIOD - 1) + trs[i]) / VOL_ATR_PERIOD;
+    series.push(a);
+  }
+  const current = series[series.length - 1];
+  const sorted = series.slice(-VOL_LOOKBACK).sort((x, y) => x - y);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  if (!(median > 0) || !(current > 0)) return unknown;
+  const ratio = current / median;
+  const state = ratio >= VOL_EXTREME ? "extreme" : ratio >= VOL_HIGH ? "high" : ratio <= VOL_LOW ? "low" : "normal";
+  return { state, ratio: Number(ratio.toFixed(2)) };
+}
+
+// Stop-distance limits in ATR multiples. Loosened only in calm volatility; never looser than legacy otherwise.
+function stopBounds(mode, regime) {
+  const calm = regime?.state === "low" || regime?.state === "normal";
+  if (!calm) return { min: MIN_STOP_ATR, max: MAX_STOP_ATR };
+  return { min: MIN_STOP_ATR_CALM, max: mode === "relaxed" ? RELAXED_MAX_STOP_ATR_CALM : MAX_STOP_ATR };
+}
 
 function getDistance(price, top, bottom) {
   if (price < bottom) return bottom - price;
@@ -366,7 +413,7 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
     tier: mode.toUpperCase(), breakdown: scores, is_sd: false, confidenceLabel: "Insufficient evidence",
     reasons: [], confluence: [], evidence: [], candidateZone: null, levels: null,
     entryStatus: "NOT_CONFIRMED", session: null, setupKey: null, management: null, sizing: null,
-    market: null, technical: null, explanation: [], sessionInfo: null
+    market: null, technical: null, explanation: [], sessionInfo: null, volatility: null
   };
   let caution = false;            // low activity / news / indicators disagree: still a signal, but half risk and B-grade
   const cautionNotes = [];
@@ -414,6 +461,12 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
     }
     if (act.condition === "NEWS_VOLATILITY") { caution = true; cautionNotes.push("High-impact news is close: half risk"); }
   }
+
+  // 1c. VOLATILITY REGIME (pair-relative). Extreme volatility never loosens anything: legacy stop limits, half risk.
+  const regime = options.volRegime ?? null;
+  const bounds = stopBounds(mode, regime);
+  result.volatility = regime ? { ...regime, minStopAtr: bounds.min, maxStopAtr: bounds.max } : null;
+  if (regime?.state === "extreme") { caution = true; cautionNotes.push("Extreme volatility: half risk, no ATR relaxation"); }
 
   // 2. HTF ALIGNMENT (mandatory in both tiers)
   const htfTrend = String(options.htfTrend ?? "").toLowerCase();
@@ -581,7 +634,7 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
 
   const buffer = atr * STOP_BUFFER_ATR;
   const structuralSL = trend === "bullish" ? blockBottom - buffer : blockTop + buffer;
-  const minimumDistance = atr * MIN_STOP_ATR;
+  const minimumDistance = atr * bounds.min;
   const stopLoss = trend === "bullish"
     ? Math.min(structuralSL, entry - minimumDistance)
     : Math.max(structuralSL, entry + minimumDistance);
@@ -590,8 +643,8 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
   if (!Number.isFinite(risk) || risk <= 0) {
     result.reasons.push("Invalid structural stop-loss."); return result;
   }
-  if (risk > atr * MAX_STOP_ATR) {
-    result.reasons.push(`Rejected: stop is ${(risk / atr).toFixed(1)} ATR, wider than the ${MAX_STOP_ATR} ATR limit.`);
+  if (risk > atr * bounds.max) {
+    result.reasons.push(`Rejected: stop is ${(risk / atr).toFixed(1)} ATR, wider than the ${bounds.max} ATR limit.`);
     return result;
   }
 
@@ -659,6 +712,7 @@ export function evaluateSetup(analysis, currentPrice, options = {}) {
   ex.push(`Higher timeframe (${htfTrend}) agrees`);
   for (const d of agreement?.details ?? []) ex.push(`${d.state === "agree" ? "Agrees: " : d.state === "oppose" ? "Against: " : ""}${d.text}`);
   if (tech?.patterns?.length) ex.push(`Candle pattern: ${tech.patterns.map((x) => x.name).slice(0, 2).join(", ")}`);
+  if (regime && regime.state !== "unknown") ex.push(`Volatility: ${regime.state} (${regime.ratio}x this pair's normal ATR)`);
   ex.push(`Session: ${sc.label}`);
   if (act) ex.push(`Market condition: ${act.label}`);
   for (const n of cautionNotes) ex.push(n);
@@ -1082,12 +1136,13 @@ function decide(ctx, opts = {}) {
     });
   }
   if (!ctx._tech) ctx._tech = technicalSnapshot(closedCandles);
+  if (!ctx._vol) ctx._vol = volatilityRegime(closedCandles);
 
   let setup = evaluateSetup(analysis, currentPrice, {
     mode, symbol: symbolKey, timeframe: tfKey,
     htfTrend: htf.trend, htfError: htf.error, htfLevels: opts.htfLevels,
     account: opts.account, lastCandle, prevCandle: ohlc(prevClosed), candleMs, timestamp,
-    activity: ctx._act, technical: ctx._tech, blockLowActivity: opts.blockLowActivity
+    activity: ctx._act, technical: ctx._tech, volRegime: ctx._vol, blockLowActivity: opts.blockLowActivity
   });
   if (!setup || typeof setup !== "object") {
     return buildErrorResult({ symbol: symbolKey, timeframe: tfKey, message: "Setup evaluator returned no valid result.", startedAt });
@@ -1150,6 +1205,7 @@ function decide(ctx, opts = {}) {
       entryStatus: setup.entryStatus ?? null,
       market: jsonSafe(setup.market ?? null), technical: jsonSafe(setup.technical ?? null),
       explanation: jsonSafe(setup.explanation ?? []), session_info: jsonSafe(setup.sessionInfo ?? null),
+      volatility: jsonSafe(setup.volatility ?? null),
       news_risk: jsonSafe(newsInfo)
     }
   };
