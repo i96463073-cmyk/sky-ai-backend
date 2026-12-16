@@ -196,23 +196,238 @@ test("premium / discount and dealing range", () => {
   assert.equal(dealingRange({ lastSwingHigh: null, lastSwingLow: st.lastSwingLow }, 105, 2, cfg).valid, false);
 });
 
-test("sessions: hours and Asian range completeness", () => {
-  assert.deepEqual(sessionsAt(Date.parse("2026-10-26T03:00:00Z"), cfg), ["asia"]);
-  assert.deepEqual(sessionsAt(Date.parse("2026-10-26T08:00:00Z"), cfg), ["london"]);
-  assert.deepEqual(sessionsAt(Date.parse("2026-10-26T13:00:00Z"), cfg), ["london", "newyork"]);
-  const day = Date.parse("2026-10-26T00:00:00Z");
-  const candles = [];
-  for (let i = 0; i < 34; i++) { // 00:00 .. 08:15
-    const t = day + i * 900000;
-    candles.push({ time: t, iso: new Date(t).toISOString(), open: 100, high: i === 10 ? 105 : 101, low: i === 20 ? 95 : 99, close: 100, closed: true });
+/* ---------- sessions (DST-aware) ---------- */
+
+const MIN = 60000;
+const M15 = 15 * MIN;
+
+// Candles from startIso to endIso (both are candle OPEN times, inclusive).
+// `special` maps "YYYY-MM-DDTHH:MM" (UTC) to overrides.
+function m15(startIso, endIso, special = {}) {
+  const out = [];
+  for (let t = Date.parse(startIso); t <= Date.parse(endIso); t += M15) {
+    const iso = new Date(t).toISOString();
+    out.push({ time: t, iso, open: 100, high: 101, low: 99, close: 100, closed: true, ...special[iso.slice(0, 16)] });
   }
-  const r = sessionRange(candles, "asia", 900000, cfg);
-  assert.equal(r.high, 105);
-  assert.equal(r.low, 95);
-  assert.equal(r.complete, true);
-  const partial = sessionRange(candles.slice(0, 12), "asia", 900000, cfg);
-  assert.equal(partial.complete, false);
+  return out;
+}
+
+// Order of the returned names is not part of the contract under test.
+function expectSessions(iso, expected) {
+  assert.deepEqual([...sessionsAt(Date.parse(iso), cfg)].sort(), [...expected].sort(), iso);
+}
+
+// [timestamp, is the named session open?]
+function expectOpen(name, rows) {
+  for (const [iso, open] of rows) {
+    assert.equal(sessionsAt(Date.parse(iso), cfg).includes(name), open, `${name} @ ${iso}`);
+  }
+}
+
+function expectRange(r, high, low, complete) {
+  assert.notEqual(r.available, false);
+  assert.equal(r.high, high);
+  assert.equal(r.low, low);
+  assert.equal(r.complete, complete);
+}
+
+test("sessions: Tokyo hours are 09:00-16:00 JST all year", () => {
+  for (const day of ["2026-01-14", "2026-07-15"]) {
+    expectOpen("asia", [
+      [`${day}T00:00:00Z`, true],
+      [`${day}T06:59:59.999Z`, true],
+      [`${day}T07:00:00Z`, false]
+    ]);
+  }
+  expectOpen("asia", [["2026-01-13T23:59:59.999Z", false], ["2026-07-14T23:59:59.999Z", false]]);
+});
+
+test("sessions: Asian range high, low and completeness", () => {
+  const candles = m15("2026-10-26T00:00:00Z", "2026-10-26T08:15:00Z", {
+    "2026-10-26T02:30": { high: 105 },
+    "2026-10-26T05:00": { low: 95 },
+    "2026-10-26T07:00": { high: 200, low: 1 } // opens at the close of Tokyo: excluded
+  });
+  expectRange(sessionRange(candles, "asia", M15, cfg), 105, 95, true);
+  // still trading
+  expectRange(sessionRange(candles.slice(0, 12), "asia", M15, cfg), 105, 99, false);
+  // history starts after the session opened
+  assert.equal(sessionRange(candles.slice(8), "asia", M15, cfg).complete, false);
+  // last session candle closes exactly at 07:00Z
+  assert.equal(sessionRange(candles.slice(0, 28), "asia", M15, cfg).complete, true);
   assert.equal(sessionRange(candles, "asia", 4 * 3600000, cfg).available, false);
+});
+
+test("sessions: London winter boundaries are 08:00-17:00 UTC (GMT)", () => {
+  expectOpen("london", [
+    ["2026-01-14T07:59:59.999Z", false],
+    ["2026-01-14T08:00:00Z", true],
+    ["2026-01-14T16:59:59.999Z", true],
+    ["2026-01-14T17:00:00Z", false]
+  ]);
+});
+
+test("sessions: London summer boundaries are 07:00-16:00 UTC (BST)", () => {
+  expectOpen("london", [
+    ["2026-07-15T06:59:59.999Z", false],
+    ["2026-07-15T07:00:00Z", true],
+    ["2026-07-15T15:59:59.999Z", true],
+    ["2026-07-15T16:00:00Z", false]
+  ]);
+  expectSessions("2026-07-15T07:00:00Z", ["london"]);
+});
+
+test("sessions: New York winter boundaries are 13:00-22:00 UTC (EST)", () => {
+  expectOpen("newyork", [
+    ["2026-01-14T12:59:59.999Z", false],
+    ["2026-01-14T13:00:00Z", true],
+    ["2026-01-14T21:59:59.999Z", true],
+    ["2026-01-14T22:00:00Z", false]
+  ]);
+});
+
+test("sessions: New York summer boundaries are 12:00-21:00 UTC (EDT)", () => {
+  expectOpen("newyork", [
+    ["2026-07-15T11:59:59.999Z", false],
+    ["2026-07-15T12:00:00Z", true],
+    ["2026-07-15T20:59:59.999Z", true],
+    ["2026-07-15T21:00:00Z", false]
+  ]);
+});
+
+test("sessions: March mismatch weeks (US on DST, UK not yet)", () => {
+  // 2026: US springs forward 8 March, UK 29 March.
+  expectSessions("2026-03-06T12:30:00Z", ["london"]);
+  for (const day of ["2026-03-09", "2026-03-27"]) {
+    expectSessions(`${day}T07:30:00Z`, []);
+    expectSessions(`${day}T12:00:00Z`, ["london", "newyork"]);
+    expectSessions(`${day}T17:00:00Z`, ["newyork"]);
+    expectSessions(`${day}T21:00:00Z`, day === "2026-03-09" ? ["sydney"] : []); // Friday 27th: Sydney is on Saturday
+  }
+  expectSessions("2026-03-30T07:00:00Z", ["london"]);
+});
+
+test("sessions: October/November mismatch week (UK back on GMT, US still on DST)", () => {
+  // 2026: UK falls back 25 October, US 1 November.
+  expectSessions("2026-10-23T07:00:00Z", ["london"]);
+  for (const day of ["2026-10-26", "2026-10-30"]) {
+    expectOpen("london", [[`${day}T07:00:00Z`, false], [`${day}T08:00:00Z`, true]]);
+    expectSessions(`${day}T12:00:00Z`, ["london", "newyork"]);
+    expectOpen("newyork", [[`${day}T21:00:00Z`, false]]);
+  }
+  expectOpen("newyork", [["2026-11-02T12:00:00Z", false], ["2026-11-02T13:00:00Z", true]]);
+});
+
+test("sessions: Sydney boundaries cross UTC midnight, in AEDT and AEST", () => {
+  // AEDT (UTC+11): 21:00Z previous day to 06:00Z
+  expectOpen("sydney", [
+    ["2026-01-13T20:59:59.999Z", false],
+    ["2026-01-13T21:00:00Z", true],
+    ["2026-01-13T23:59:59.999Z", true],
+    ["2026-01-14T00:00:00Z", true],
+    ["2026-01-14T05:59:59.999Z", true],
+    ["2026-01-14T06:00:00Z", false]
+  ]);
+  // AEST (UTC+10): 22:00Z previous day to 07:00Z
+  expectOpen("sydney", [
+    ["2026-07-14T21:59:59.999Z", false],
+    ["2026-07-14T22:00:00Z", true],
+    ["2026-07-15T00:00:00Z", true],
+    ["2026-07-15T06:59:59.999Z", true],
+    ["2026-07-15T07:00:00Z", false]
+  ]);
+  // Australian transitions: 5 April and 4 October 2026
+  expectOpen("sydney", [
+    ["2026-04-02T21:00:00Z", true], ["2026-04-05T21:00:00Z", false], ["2026-04-05T22:00:00Z", true],
+    ["2026-10-01T21:00:00Z", false], ["2026-10-01T22:00:00Z", true], ["2026-10-04T21:00:00Z", true]
+  ]);
+});
+
+test("sessions: weekdays follow each market's local date, not the UTC date", () => {
+  // Sunday in UTC, Monday morning in Sydney
+  expectSessions("2026-01-18T21:00:00Z", ["sydney"]);
+  // Friday in UTC, Saturday morning in Sydney
+  expectSessions("2026-01-16T21:00:00Z", ["newyork"]);
+  // Sunday 15:00 UTC is already Monday 00:00 in Tokyo, but before the open
+  expectSessions("2026-01-18T15:00:00Z", []);
+  expectSessions("2026-01-19T00:00:00Z", ["asia", "sydney"]);
+  // weekends
+  for (const iso of ["2026-01-17T03:00:00Z", "2026-01-17T14:00:00Z", "2026-01-18T03:00:00Z", "2026-01-18T14:00:00Z"]) {
+    expectSessions(iso, []);
+  }
+});
+
+test("sessions: Sydney range spans UTC midnight", () => {
+  const candles = m15("2026-01-13T20:00:00Z", "2026-01-14T06:30:00Z", {
+    "2026-01-13T20:45": { high: 300, low: 1 }, // before the open
+    "2026-01-13T22:00": { high: 110 },
+    "2026-01-14T03:00": { low: 90 },
+    "2026-01-14T06:00": { high: 300, low: 1 } // at the close
+  });
+  expectRange(sessionRange(candles, "sydney", M15, cfg), 110, 90, true);
+});
+
+test("sessions: London and New York ranges move with DST", () => {
+  const spikes = (before, open, last, after) => ({
+    [before]: { high: 300, low: 1 }, [open]: { high: 110 }, [last]: { low: 90 }, [after]: { high: 300, low: 1 }
+  });
+  const london = m15("2026-07-15T06:00:00Z", "2026-07-15T16:30:00Z",
+    spikes("2026-07-15T06:45", "2026-07-15T07:00", "2026-07-15T15:45", "2026-07-15T16:00"));
+  expectRange(sessionRange(london, "london", M15, cfg), 110, 90, true);
+  const ny = m15("2026-01-14T12:00:00Z", "2026-01-14T22:30:00Z",
+    spikes("2026-01-14T12:45", "2026-01-14T13:00", "2026-01-14T21:45", "2026-01-14T22:00"));
+  expectRange(sessionRange(ny, "newyork", M15, cfg), 110, 90, true);
+});
+
+test("sessions: range uses the local calendar date of the newest candle", () => {
+  // Newest candle is 15 Jan in UTC but still 14 Jan in New York.
+  const ny = m15("2026-01-14T13:00:00Z", "2026-01-15T02:00:00Z", { "2026-01-14T15:00": { high: 120, low: 80 } });
+  expectRange(sessionRange(ny, "newyork", M15, cfg), 120, 80, true);
+
+  // Newest candle is 14 Jan in UTC but already 15 Jan in Tokyo, before the open:
+  // the previous day's range must not be returned.
+  const tokyo = m15("2026-01-14T00:00:00Z", "2026-01-14T15:00:00Z", { "2026-01-14T02:00": { high: 150, low: 50 } });
+  assert.equal(sessionRange(tokyo, "asia", M15, cfg).available, false);
+
+  // Only the newest local date counts.
+  const twoDays = m15("2026-01-13T00:00:00Z", "2026-01-14T07:00:00Z", { "2026-01-13T02:00": { high: 150, low: 50 } });
+  expectRange(sessionRange(twoDays, "asia", M15, cfg), 101, 99, true);
+});
+
+test("sessions: invalid timestamps give no active sessions", () => {
+  for (const bad of [NaN, Infinity, -Infinity, undefined, "not-a-date"]) {
+    assert.deepEqual(sessionsAt(bad, cfg), [], String(bad));
+  }
+});
+
+test("sessions: invalid timeframe, unknown or missing session, empty candles", () => {
+  const candles = m15("2026-01-14T00:00:00Z", "2026-01-14T08:00:00Z");
+  for (const tf of [0, -M15, NaN, Infinity, undefined]) {
+    assert.equal(sessionRange(candles, "asia", tf, cfg).available, false, `timeframe ${tf}`);
+  }
+  assert.equal(sessionRange(candles, "frankfurt", M15, cfg).available, false);
+  assert.equal(sessionRange([], "asia", M15, cfg).available, false);
+
+  assert.ok(DEFAULTS.sessions, "expects DEFAULTS.sessions");
+  const none = { ...cfg, sessions: {} };
+  assert.deepEqual(sessionsAt(Date.parse("2026-01-14T03:00:00Z"), none), []);
+  assert.equal(sessionRange(candles, "asia", M15, none).available, false);
+});
+
+test("sessions: invalid candle data never leaks into a range", () => {
+  const candles = m15("2026-01-14T00:00:00Z", "2026-01-14T07:00:00Z");
+  for (const bad of [{ high: NaN }, { low: NaN }, { high: undefined }, { low: Infinity }, { time: NaN }]) {
+    const dirty = candles.map((c, i) => (i === 4 ? { ...c, ...bad } : c));
+    const r = sessionRange(dirty, "asia", M15, cfg);
+    // Rejecting the range or skipping the bad candle are both acceptable.
+    if (r.available !== false) {
+      assert.equal(r.high, 101, JSON.stringify(Object.keys(bad)));
+      assert.equal(r.low, 99, JSON.stringify(Object.keys(bad)));
+    }
+  }
+  const badNewest = candles.concat([{ ...candles[0], time: NaN, iso: "invalid" }]);
+  const r = sessionRange(badNewest, "asia", M15, cfg);
+  if (r.available !== false) assert.ok(Number.isFinite(r.high) && Number.isFinite(r.low));
 });
 
 function hourly(startIso, endIso, special = {}) {
