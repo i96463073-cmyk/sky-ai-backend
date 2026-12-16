@@ -23,13 +23,73 @@ export class ProviderError extends Error {
   }
 }
 
-// Approximate FX/metals weekly closure in UTC: Fri 21:00 -> Sun 22:00.
-// (Real close times shift by an hour with daylight saving; this is deliberately wide.)
-export function isMarketClosed(ms) {
+// ---------- market hours (DST-aware) ----------
+// The Forex week runs from Sunday 17:00 to Friday 17:00 New York local time. The UTC equivalent moves by an
+// hour with US daylight saving (Fri 21:00 UTC in summer, Fri 22:00 UTC in winter), so it is always derived
+// from the America/New_York clock for the actual date and never from a fixed UTC hour. Uses the same
+// Intl-based technique as engine.js; the server's own time zone and Kenya time are never involved.
+const MARKET_TZ = "America/New_York";
+const MARKET_SWITCH_HOUR = 17;                 // Friday close / Sunday open, New York local time
+const MIN_VALID_MS = Date.UTC(2000, 0, 1);     // rejects 0/1970 values and seconds passed as milliseconds
+const WEEKDAY_INDEX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+let nyFormatter = null;
+
+function newYorkClock(ms) {
+  if (!nyFormatter) {
+    nyFormatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: MARKET_TZ, weekday: "short", hour: "numeric", minute: "numeric", hourCycle: "h23"
+    });
+  }
+  const p = {};
+  for (const part of nyFormatter.formatToParts(new Date(ms))) p[part.type] = part.value;
+  const day = WEEKDAY_INDEX[p.weekday];
+  const hour = Number(p.hour) % 24;
+  const minute = Number(p.minute);
+  if (day === undefined || !Number.isFinite(hour) || !Number.isFinite(minute)) return null;
+  return { day, hour, minute };
+}
+
+function toValidMs(value) {
+  if (value instanceof Date) value = value.getTime();
+  if (typeof value !== "number" || !Number.isFinite(value) || value < MIN_VALID_MS) return null;
+  return value;
+}
+
+// Last-resort schedule if the New York clock cannot be read. It only ever closes EARLIER and opens LATER
+// than the real market (Fri 21:00 UTC -> Sun 22:00 UTC), so it can never report a closed market as open.
+function conservativeUtcClosed(ms) {
   const d = new Date(ms);
   const day = d.getUTCDay();
   const hour = d.getUTCHours();
   return day === 6 || (day === 5 && hour >= 21) || (day === 0 && hour < 22);
+}
+
+// Returns { status: "open" | "closed" | "unknown", reason }.
+// "unknown" is returned for missing or invalid timestamps and is never treated as open.
+export function getMarketStatus(value) {
+  const ms = toValidMs(value);
+  if (ms === null) return { status: "unknown", reason: "missing or invalid timestamp" };
+  try {
+    const c = newYorkClock(ms);
+    if (c) {
+      const afterSwitch = c.hour >= MARKET_SWITCH_HOUR;   // 17:00 sharp counts as after
+      if (c.day === 6) return { status: "closed", reason: "Saturday (New York)" };
+      if (c.day === 5 && afterSwitch) return { status: "closed", reason: "after Friday 17:00 New York close" };
+      if (c.day === 0 && !afterSwitch) return { status: "closed", reason: "before Sunday 17:00 New York open" };
+      return { status: "open", reason: "inside the weekly New York trading week" };
+    }
+  } catch {
+    // fall through to the conservative schedule
+  }
+  return {
+    status: conservativeUtcClosed(ms) ? "closed" : "open",
+    reason: "fallback: approximate UTC schedule (New York clock unavailable)"
+  };
+}
+
+// Same name and meaning as before (true = closed). Unknown/invalid timestamps count as closed, never open.
+export function isMarketClosed(ms) {
+  return getMarketStatus(ms).status !== "open";
 }
 
 export function validateBar(raw, tf) {
@@ -136,12 +196,17 @@ export function normalizeBars(payload, symbolKey, tfKey) {
 
 // Freshness of the newest candle relative to "now".
 // stale = market should be open but the newest candle opened more than 2 intervals ago.
+// If "now" is missing or invalid the market status cannot be established, so the result is "stale" (blocks
+// signals, as it always did for a NaN clock) with a reason, never "fresh".
 export function assessFreshness(candles, tfKey, nowMs) {
   if (!candles || candles.length === 0) return { status: "no_data" };
   const tf = TIMEFRAMES[tfKey];
   const last = candles[candles.length - 1];
   const ageMs = nowMs - last.time;
-  if (isMarketClosed(nowMs)) return { status: "market_closed", ageMs, latestCandleTime: last.iso };
+  const market = getMarketStatus(nowMs);
+  if (market.status === "unknown")
+    return { status: "stale", ageMs: Number.isFinite(ageMs) ? ageMs : null, latestCandleTime: last.iso, reason: "market status unknown: invalid current time" };
+  if (market.status === "closed") return { status: "market_closed", ageMs, latestCandleTime: last.iso };
   return { status: ageMs <= tf.ms * 2 ? "fresh" : "stale", ageMs, latestCandleTime: last.iso };
 }
 
