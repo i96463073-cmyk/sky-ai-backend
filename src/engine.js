@@ -46,7 +46,7 @@ const PROFILES = {
     retestMaxAge: 1, maxZoneAtr: 1.0
   },
   relaxed: {
-    minScore: 75, killzonesOnly: false, requireSweep: false, requireSequence: false,
+    minScore: 55, killzonesOnly: false, requireSweep: false, requireSequence: false,
     rejectOnOpposingZone: false, minBodyATR: 0.3, strongConfirm: false, riskScale: 0.5,
     retestMaxAge: 3, maxZoneAtr: 1.5
   }
@@ -1345,7 +1345,7 @@ export async function scanAll(env, options = {}) {
     const sig = result.signal || {}, act = sig.market || {}, tech = sig.technical || {};
     const found = result.status === "SETUP_FOUND", forming = result.status === "SETUP_FORMING";
     const score = Number(sig.score) || 0;
-    const quality = found ? 22 + Math.max(0, Math.min(18, ((score - 75) * 18) / 25)) : forming ? 10 + Math.max(0, Math.min(6, ((score - 75) * 6) / 25)) : 0;
+    const quality = found ? 22 + Math.max(0, Math.min(18, ((score - 55) * 18) / 45)) : forming ? 10 + Math.max(0, Math.min(6, ((score - 55) * 6) / 45)) : 0;
     const lv = sig.levels;
     let rr = 0;
     if (lv && finite(lv.entry) !== null && finite(lv.stop_loss) !== null && lv.take_profit?.length) {
