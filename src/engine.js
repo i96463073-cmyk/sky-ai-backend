@@ -40,7 +40,6 @@ const TARGET_BUFFER_ATR = 0.1;       // stop TPs slightly before an obstacle
 // Daily quota
 const MIN_DAILY_SIGNALS = 3;
 const DAY_TIME_ZONE = "Africa/Nairobi";   // defines when "a day" starts/ends (EAT)
-const RELAX_AFTER_LONDON_HOUR = 9;        // relaxed tier unlocks after 09:00 London if under quota
 
 // Lifecycle
 const WATCH_EXPIRY_CANDLES = 12;     // "watch" setups die after this many candles
@@ -784,12 +783,14 @@ export class SignalTracker {
     const ms = toMs(timestamp);
     const count = Number(this.daily.get(this.dayKey(ms)) ?? 0);
     const day = new Date(ms).getUTCDay();
-    const londonHour = zonedParts(ms, "Europe/London").hour;
     const weekday = day !== 0 && day !== 6;
+
     return {
-      date: this.dayKey(ms), count, target: MIN_DAILY_SIGNALS,
+      date: this.dayKey(ms),
+      count,
+      target: MIN_DAILY_SIGNALS,
       met: count >= MIN_DAILY_SIGNALS,
-      relaxedUnlocked: weekday && count < MIN_DAILY_SIGNALS && londonHour >= RELAX_AFTER_LONDON_HOUR
+      relaxedUnlocked: weekday && count < MIN_DAILY_SIGNALS
     };
   }
 
@@ -1267,7 +1268,14 @@ export async function scanAll(env, options = {}) {
   const tradableNow = !sc0.closed && sc0.active.length > 0;
   const strictSession = tradableNow;
   const q0 = tracker.quota(nowTs);
-  const relaxedActive = q0.relaxedUnlocked && tradableNow;
+  const mainSessionActive =
+    sc0.active.includes("LONDON") ||
+    sc0.active.includes("NEW_YORK");
+
+  const relaxedActive =
+    q0.relaxedUnlocked &&
+    tradableNow &&
+    mainSessionActive;
 
   const out = {
     ok: true, engineVersion: ENGINE_VERSION, session, strictSession, relaxedActive,
